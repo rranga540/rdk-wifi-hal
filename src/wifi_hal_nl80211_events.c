@@ -238,6 +238,14 @@ static void nl80211_associate_event(wifi_interface_info_t *interface, struct nla
         len = nla_len(tb[NL80211_ATTR_FRAME]);
         mgmt = (const struct ieee80211_mgmt *) nla_data(tb[NL80211_ATTR_FRAME]);
         status = le_to_host16(mgmt->u.assoc_resp.status_code);
+        {
+            mac_addr_str_t assoc_peer_str;
+            wifi_hal_info_print("%s:%d: interface:%s assoc resp from:%s status:%d aid:%d "
+                "len:%zu req_ie:%s wpa_state:%d\n", __func__, __LINE__, interface->name,
+                to_mac_str(mgmt->sa, assoc_peer_str), status,
+                le_to_host16(mgmt->u.assoc_resp.aid) & 0x3fff, len,
+                tb[NL80211_ATTR_REQ_IE] ? "present" : "absent", interface->wpa_s.wpa_state);
+        }
         if (status != WLAN_STATUS_SUCCESS) {
             os_memset(&event, 0, sizeof(event));
             event.assoc_reject.bssid = mgmt->bssid;
@@ -312,9 +320,18 @@ static void nl80211_authenticate_event(wifi_interface_info_t *interface, struct 
             event.auth.ies = mgmt->u.auth.variable;
             event.auth.ies_len = len - 24 - sizeof(mgmt->u.auth);
         }
+        {
+            mac_addr_str_t auth_peer_str;
+            wifi_hal_info_print("%s:%d: interface:%s auth frame from:%s alg:%d transaction:%d "
+                "status:%d ies_len:%zu wpa_state:%d\n", __func__, __LINE__, interface->name,
+                to_mac_str(mgmt->sa, auth_peer_str), event.auth.auth_type,
+                event.auth.auth_transaction, event.auth.status_code, event.auth.ies_len,
+                interface->wpa_s.wpa_state);
+        }
 
     } else {
-        wifi_hal_dbg_print("%s:%d: NO FRAME \n", __func__, __LINE__);
+        wifi_hal_error_print("%s:%d: interface:%s auth event without frame (timeout?)\n",
+            __func__, __LINE__, interface->name);
     }
 
 #if defined(BANANA_PI_PORT) && (HOSTAPD_VERSION >= 211)

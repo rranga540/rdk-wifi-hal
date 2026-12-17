@@ -445,7 +445,12 @@ typedef struct {
     mac_address_t src_addr;
     int buff_len;
     int sta_4addr;
+    /* Result of the last NL80211_CMD_AUTHENTICATE: 0 accepted, <0 error,
+     * WIFI_HAL_AUTH_REQ_NOT_SENT if the SME never reached the driver. */
+    int auth_req_status;
 } wifi_sta_priv_t;
+
+#define WIFI_HAL_AUTH_REQ_NOT_SENT 1
 
 typedef struct {
     int     br_sock_fd;

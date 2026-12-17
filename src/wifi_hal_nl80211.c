@@ -3098,8 +3098,24 @@ void recv_data_frame(wifi_interface_info_t *interface)
                 wifi_hal_dbg_print("%s:%d Rssi 0x%02x bitrate 0x%02x noise 0x%02x\n", __func__, __LINE__, rssi, bitrate, noise);
                 mgmt = (struct ieee80211_mgmt *)(buff + shift);
 
-                if ((memcmp(mgmt->da, bmac, sizeof(mac_address_t)) != 0) && (memcmp(mgmt->da, interface->mac, sizeof(mac_address_t)) != 0))
+                u16 sim_stype = (len >= 2) ? WLAN_FC_GET_STYPE(le_to_host16(mgmt->frame_control)) : 0;
+                bool sim_log = (len >= 24) && (sim_stype != WLAN_FC_STYPE_PROBE_REQ);
+
+                if ((memcmp(mgmt->da, bmac, sizeof(mac_address_t)) != 0) && (memcmp(mgmt->da, interface->mac, sizeof(mac_address_t)) != 0)) {
+                    if (sim_log) {
+                        wifi_hal_dbg_print("%s:%d: interface:%s dropping sim mgmt stype:%d from:%s "
+                            "to:%s (not for this AP)\n", __func__, __LINE__, interface->name,
+                            sim_stype, to_mac_str(mgmt->sa, src_mac_str),
+                            to_mac_str(mgmt->da, dst_mac_str));
+                    }
                     return;
+                }
+                if (sim_log) {
+                    wifi_hal_info_print("%s:%d: interface:%s sim mgmt stype:%d from:%s to:%s len:%zu "
+                        "rssi:%d -> SEND_USR_PACKET\n", __func__, __LINE__, interface->name,
+                        sim_stype, to_mac_str(mgmt->sa, src_mac_str),
+                        to_mac_str(mgmt->da, dst_mac_str), len, rssi);
+                }
 
                 // 66 Broadcom SW+HW headers + 2 pad + 4 fcs
                 data = (unsigned char*)calloc(len + 68 + 4, sizeof(unsigned char));
@@ -3129,6 +3145,9 @@ void recv_data_frame(wifi_interface_info_t *interface)
                     ret = nl80211_send_and_recv(msg, NULL, &g_wifi_hal, NULL, NULL);
                     if (ret != 0) {
                         wifi_hal_error_print("%s:%d: Failed to send packet for interface: %s error: %d(%s)\n", __func__, __LINE__, interface->name, ret, strerror(-ret));
+                    } else if (sim_log) {
+                        wifi_hal_dbg_print("%s:%d: interface:%s sim mgmt stype:%d injected\n",
+                            __func__, __LINE__, interface->name, sim_stype);
                     }
                 }
 
@@ -3207,6 +3226,9 @@ void recv_data_frame(wifi_interface_info_t *interface)
                 ret = nl80211_send_and_recv(msg, NULL, &g_wifi_hal, NULL, NULL);
                 if (ret != 0) {
                     wifi_hal_error_print("%s:%d: Failed to send packet for interface: %s error: %d(%s)\n", __func__, __LINE__, interface->name, ret, strerror(-ret));
+                } else if (proto == ETH_P_EAPOL) {
+                    wifi_hal_info_print("%s:%d: interface:%s injected sim EAPOL from:%s len:%zu\n",
+                        __func__, __LINE__, interface->name, to_mac_str(sta, mac_str), len);
                 }
             }
 
@@ -3337,6 +3359,13 @@ void recv_data_frame(wifi_interface_info_t *interface)
         if (is_rx_frame == false) {
             return;
         }
+        wifi_hal_info_print("%s:%d: interface:%s from:%s eapol rx len:%d key_info:0x%04x "
+            "sta_state:%d wpa_sm:%p%s\n", __func__, __LINE__, interface->name,
+            to_mac_str(eth_hdr->src, src_mac_str), buflen,
+            (buflen >= (int)(sizeof(struct ieee8023_hdr) + sizeof(struct ieee802_1x_hdr) + 3)) ?
+                WPA_GET_BE16((uint8_t *)(hdr + 1) + 1) : 0,
+            interface->u.sta.state, interface->u.sta.wpa_sm,
+            (interface->u.sta.state < WPA_ASSOCIATED) ? " - buffering until associated" : "");
         if (interface->u.sta.wpa_sm && interface->u.sta.state >= WPA_ASSOCIATED) {
 #if HOSTAPD_VERSION >= 211 //2.11
             if (!interface->u.sta.wpa_sm->eapol || !eapol_sm_rx_eapol(interface->u.sta.wpa_sm->eapol,(unsigned char *)&sta,
@@ -11747,6 +11776,53 @@ int nl80211_connect_sta(wifi_interface_info_t *interface)
         memcpy(buff, backhaul->ie, backhaul->ie_len);
         bss_ie->buff = buff;
         bss_ie->buff_len = backhaul->ie_len;
+        wifi_hal_info_print("%s:%d: using %zu IE bytes supplied by caller for bssid:%s\n",
+            __func__, __LINE__, (size_t)backhaul->ie_len, to_mac_str(backhaul->bssid, bssid_str));
+    } else {
+        /* Callers such as the test suite pass only SSID/BSSID/freq. Without the AP's
+         * RSN/RSNXE the SME cannot pick SAE or build the SAE commit, so take the IEs
+         * from the scan result of the same BSSID. */
+        mac_addr_str_t scan_key_str;
+        char *scan_key = to_mac_str(backhaul->bssid, scan_key_str);
+        wifi_bss_info_t *scan_bss;
+
+        pthread_mutex_lock(&interface->scan_info_mutex);
+        scan_bss = (interface->scan_info_map != NULL) ?
+            hash_map_get(interface->scan_info_map, scan_key) : NULL;
+        if (scan_bss != NULL && scan_bss->ie_len > 0) {
+            u8 *buff = realloc(bss_ie->buff, scan_bss->ie_len);
+            if (buff == NULL) {
+                pthread_mutex_unlock(&interface->scan_info_mutex);
+                wifi_hal_error_print("%s:%d: Failed to allocate scan result IE buffer\n",
+                    __func__, __LINE__);
+                return -1;
+            }
+            memcpy(buff, scan_bss->ie, scan_bss->ie_len);
+            bss_ie->buff = buff;
+            bss_ie->buff_len = scan_bss->ie_len;
+
+            if (scan_bss->ie_len <= sizeof(backhaul->ie)) {
+                memcpy(backhaul->ie, scan_bss->ie, scan_bss->ie_len);
+                backhaul->ie_len = scan_bss->ie_len;
+            }
+            if (backhaul->freq == 0) {
+                backhaul->freq = scan_bss->freq;
+            } else if (scan_bss->freq != 0 && scan_bss->freq != backhaul->freq) {
+                wifi_hal_info_print("%s:%d: requested freq:%d differs from scan freq:%d for "
+                    "bssid:%s\n", __func__, __LINE__, backhaul->freq, scan_bss->freq, scan_key);
+            }
+            wifi_hal_info_print("%s:%d: using %zu IE bytes from scan result for bssid:%s "
+                "ssid:%s freq:%d rssi:%d sec_mode:%d\n", __func__, __LINE__,
+                (size_t)scan_bss->ie_len, scan_key, scan_bss->ssid, scan_bss->freq,
+                scan_bss->rssi, scan_bss->sec_mode);
+        } else {
+            wifi_hal_error_print("%s:%d: no scan IEs for bssid:%s (scan entry:%s, scan "
+                "entries:%u), using cached IEs len:%zu\n", __func__, __LINE__, scan_key,
+                scan_bss ? "present/no IEs" : "missing",
+                (interface->scan_info_map != NULL) ? hash_map_count(interface->scan_info_map) : 0,
+                bss_ie->buff_len);
+        }
+        pthread_mutex_unlock(&interface->scan_info_mutex);
     }
 
     wifi_hal_dbg_print("%s:%d:bssid:%s frequency:%d ssid:%s sta radio:%d for vap radio:%d\n",
@@ -12404,7 +12480,55 @@ int nl80211_connect_sta(wifi_interface_info_t *interface)
 
     wpa_hexdump(MSG_MSGDUMP, "CONN_BSS_IE", bss_ie->buff, bss_ie->buff_len);
 
+    {
+        const u8 *conn_rsn = (bss_ie->buff != NULL) ?
+            get_ie(bss_ie->buff, bss_ie->buff_len, WLAN_EID_RSN) : NULL;
+        const u8 *conn_rsnxe = (bss_ie->buff != NULL) ?
+            get_ie(bss_ie->buff, bss_ie->buff_len, WLAN_EID_RSNX) : NULL;
+
+        wifi_hal_info_print("%s:%d: interface:%s bssid:%s freq:%d ssid:%s security_mode:%d "
+            "encr:%d mfp:%d key_mgmt:0x%x ie_len:%zu rsn_ie:%s(len %d) rsnxe:%s(capa 0x%02x) "
+            "sae_pwe:%d wpa_state:%d\n", __func__, __LINE__, interface->name,
+            to_mac_str(backhaul->bssid, bssid_str), backhaul->freq, backhaul->ssid,
+            security->mode, security->encr, security->mfp,
+            interface->wpa_s.current_ssid->key_mgmt, bss_ie->buff_len,
+            conn_rsn ? "present" : "MISSING", conn_rsn ? conn_rsn[1] : 0,
+            conn_rsnxe ? "present" : "missing", rsnxe_capa,
+            interface->wpa_s.conf ? interface->wpa_s.conf->sae_pwe : -1,
+            interface->wpa_s.wpa_state);
+        if (conn_rsn == NULL && security->mode != wifi_security_mode_none) {
+            wifi_hal_error_print("%s:%d: AP RSN IE not available for bssid:%s, SME cannot "
+                "select SAE/PSK correctly (scan not complete?)\n", __func__, __LINE__,
+                bssid_str);
+        }
+    }
+
+    interface->u.sta.auth_req_status = WIFI_HAL_AUTH_REQ_NOT_SENT;
     sme_send_authentication(&interface->wpa_s, curr_bss, interface->wpa_s.current_ssid, 1);
+
+    /* auth_req_status is set by wifi_supplicant_drv_authenticate(): <0 means the
+     * driver rejected NL80211_CMD_AUTHENTICATE, NOT_SENT means the SME bailed out
+     * before reaching the driver. Report failure so the caller does not treat the
+     * STA as connected. ASSOCIATING is accepted for SME paths that skip auth. */
+    if (interface->u.sta.auth_req_status < 0 ||
+        (interface->u.sta.auth_req_status == WIFI_HAL_AUTH_REQ_NOT_SENT &&
+         interface->wpa_s.wpa_state != WPA_ASSOCIATING)) {
+        wifi_hal_error_print("%s:%d: authentication request failed for bssid:%s "
+            "(wpa_state:%d auth_req_status:%d%s)\n", __func__, __LINE__,
+            to_mac_str(backhaul->bssid, bssid_str), interface->wpa_s.wpa_state,
+            interface->u.sta.auth_req_status,
+            (interface->u.sta.auth_req_status == WIFI_HAL_AUTH_REQ_NOT_SENT) ?
+                " - SME did not send AUTHENTICATE" : " - driver rejected AUTHENTICATE");
+        return -1;
+    }
+    if (interface->wpa_s.wpa_state < WPA_AUTHENTICATING) {
+        wifi_hal_info_print("%s:%d: AUTHENTICATE accepted but wpa_state:%d < AUTHENTICATING "
+            "for bssid:%s (AP may already have rejected auth)\n", __func__, __LINE__,
+            interface->wpa_s.wpa_state, to_mac_str(backhaul->bssid, bssid_str));
+    }
+    wifi_hal_info_print("%s:%d: authentication request sent for bssid:%s wpa_state:%d "
+        "selected key_mgmt:0x%x\n", __func__, __LINE__, to_mac_str(backhaul->bssid, bssid_str),
+        interface->wpa_s.wpa_state, interface->wpa_s.key_mgmt);
     return 0;
 #else
     if (interface->u.sta.pending_rx_eapol) {
@@ -13967,6 +14091,11 @@ static int scan_info_handler(struct nl_msg *msg, void *arg)
             wifi_hal_stats_dbg_print("%s:%d: [SCAN] found backhaul bssid:%s rssi:%d snr = %d chan_utilization = %d noise = %d on freq:%d for ssid:%s\n", __func__, __LINE__,
                         to_mac_str(bssid, bssid_str), scan_info_ap->rssi, scan_info_ap->snr, scan_info_ap->chan_utilization, scan_info_ap->noise, scan_info_ap->freq, scan_info_ap->ssid);
             memcpy(vap->u.sta_info.bssid, bssid, sizeof(bssid_t));
+            wifi_hal_stats_dbg_print("%s:%d: [SCAN] backhaul candidate bssid:%s ie_len:%d "
+                "beacon_ie_len:%d rsn:%s sec_mode:%d (IEs stored in scan_info_map)\n", __func__,
+                __LINE__, bssid_str, (ie != NULL) ? len : 0, beacon_ie_len,
+                (ie != NULL && get_ie(ie, len, WLAN_EID_RSN) != NULL) ? "present" : "missing",
+                scan_info_ap->sec_mode);
 #if defined(CONFIG_WIFI_EMULATOR) || defined(BANANA_PI_PORT)
             wifi_ie_info_t *bss_ie = &interface->bss_elem_ie[radio_index];
             wifi_ie_info_t *beacon_ie = &interface->beacon_elem_ie[radio_index];
@@ -20971,9 +21100,22 @@ int wifi_supplicant_drv_associate(void *priv, struct wpa_driver_associate_params
     if (params->rrm_used) {
         nla_put_flag(msg, NL80211_ATTR_USE_RRM);
     }
+    {
+        mac_addr_str_t assoc_bssid_str;
+        wifi_hal_info_print("%s:%d: interface:%s bssid:%s freq:%d key_mgmt_suite:0x%x "
+            "pairwise:0x%x group:0x%x wpa_proto:0x%x wpa_ie_len:%zu rsn_ie_in_req:%s\n",
+            __func__, __LINE__, interface->name,
+            params->bssid ? to_mac_str(params->bssid, assoc_bssid_str) : "null",
+            params->freq.freq, params->key_mgmt_suite, params->pairwise_suite,
+            params->group_suite, params->wpa_proto, params->wpa_ie_len,
+            (params->wpa_ie && get_ie(params->wpa_ie, params->wpa_ie_len, WLAN_EID_RSN)) ?
+                "yes" : "no");
+    }
     nla_put(msg, NL80211_ATTR_IE, params->wpa_ie_len, params->wpa_ie);
     ret = nl80211_send_and_recv(msg, NULL, &g_wifi_hal, NULL, NULL);
     if (ret == 0) {
+        wifi_hal_info_print("%s:%d: NL80211_CMD_ASSOCIATE accepted by driver\n", __func__,
+            __LINE__);
         return 0;
     }
     wifi_hal_error_print("%s:%d: associate command failed: ret=%d (%s)\n", __func__, __LINE__,
@@ -20993,22 +21135,45 @@ int wifi_supplicant_drv_authenticate(void *priv, struct wpa_driver_auth_params *
     wifi_vap_security_t *security;
     vap = &interface->vap_info;
     int security_mode = 0;
+    bool use_sae;
+    mac_addr_str_t auth_bssid_str;
 
     wifi_hal_dbg_print("%s:%d: Enter\n", __func__, __LINE__);
 
+    if (interface == NULL || params == NULL || params->bssid == NULL) {
+        wifi_hal_error_print("%s:%d: invalid arguments interface:%p params:%p\n", __func__,
+            __LINE__, interface, params);
+        return -1;
+    }
+    vap = &interface->vap_info;
     security = &interface->vap_info.u.sta_info.security;
+    interface->u.sta.auth_req_status = WIFI_HAL_AUTH_REQ_NOT_SENT;
 
     security_mode = get_vap_security_mode(vap, security);
+
+    /* SAE is requested only when the SME actually built an SAE commit/confirm.
+     * Sending AUTH_TYPE_SAE with empty SAE data is rejected by the kernel. */
+    use_sae = (params->auth_alg & WPA_AUTH_ALG_SAE) && (params->auth_data != NULL) &&
+        (params->auth_data_len > 0);
+
+    wifi_hal_info_print("%s:%d: interface:%s bssid:%s freq:%d ssid_len:%zu security_mode:%d "
+        "auth_alg:0x%x auth_data_len:%zu auth_transaction:%d -> auth_type:%s\n", __func__,
+        __LINE__, interface->name, to_mac_str(params->bssid, auth_bssid_str), params->freq,
+        params->ssid_len, security_mode, params->auth_alg, params->auth_data_len,
+        (params->auth_data_len >= 2) ? WPA_GET_LE16(params->auth_data) : -1,
+        use_sae ? "SAE" : "OPEN_SYSTEM");
+
     if ((msg = nl80211_drv_cmd_msg(g_wifi_hal.nl80211_id, interface, 0, NL80211_CMD_AUTHENTICATE)) == NULL) {
+        wifi_hal_error_print("%s:%d: failed to allocate NL80211_CMD_AUTHENTICATE msg\n",
+            __func__, __LINE__);
+        interface->u.sta.auth_req_status = -ENOMEM;
         return -1;
     }
     nla_put(msg, NL80211_ATTR_SSID, params->ssid_len, params->ssid);
     nla_put(msg, NL80211_ATTR_MAC, ETH_ALEN, params->bssid);
     nla_put_u32(msg, NL80211_ATTR_WIPHY_FREQ, params->freq);
 
-    if ((security_mode == wifi_security_mode_wpa3_personal) ||
-        (security_mode == wifi_security_mode_wpa3_transition) ||
-        (security_mode == wifi_security_mode_wpa3_compatibility)) {
+    if (use_sae) {
 #if defined(CONFIG_IEEE80211BE) && defined(CONFIG_GENERIC_MLO)
         /**
          * Added to force H2E PWE in order for WPA3 personal MLO connection to succeed
@@ -21016,22 +21181,21 @@ int wifi_supplicant_drv_authenticate(void *priv, struct wpa_driver_auth_params *
         if (params->mld && params->ap_mld_addr &&
             (nla_put_u8(msg, NL80211_ATTR_SAE_PWE, NL80211_SAE_PWE_HASH_TO_ELEMENT) != 0)) {
             wifi_hal_error_print("%s:%d: Failed to set SAE PWE to H2E\n", __func__, __LINE__);
+            nlmsg_free(msg);
+            interface->u.sta.auth_req_status = -EINVAL;
             return -1;
         }
 #endif /* CONFIG_IEEE80211BE & CONFIG_GENERIC_MLO */
-#ifndef _PLATFORM_BANANAPI_R4_
         nla_put(msg, NL80211_ATTR_SAE_DATA, params->auth_data_len, params->auth_data);
         nla_put_u32(msg, NL80211_ATTR_AUTH_TYPE, NL80211_AUTHTYPE_SAE);
-#else
-        if (params->auth_data_len > 0) {
-            nla_put(msg, NL80211_ATTR_SAE_DATA, params->auth_data_len, params->auth_data);
-            nla_put_u32(msg, NL80211_ATTR_AUTH_TYPE, NL80211_AUTHTYPE_SAE);
-        } else {
-            wifi_hal_dbg_print("%s:%d: Empty SAE data: using open system authentication\n", __func__, __LINE__);
-            nla_put_u32(msg, NL80211_ATTR_AUTH_TYPE, NL80211_AUTHTYPE_OPEN_SYSTEM);
-        }
-#endif // _PLATFORM_BANANAPI_R4_
     } else {
+        if ((security_mode == wifi_security_mode_wpa3_personal) ||
+            (security_mode == wifi_security_mode_wpa3_transition) ||
+            (security_mode == wifi_security_mode_wpa3_compatibility)) {
+            wifi_hal_info_print("%s:%d: No SAE data (auth_alg:0x%x len:%zu): using open system "
+                "authentication for WPA3 security mode:%d\n", __func__, __LINE__,
+                params->auth_alg, params->auth_data_len, security_mode);
+        }
         nla_put_u32(msg, NL80211_ATTR_AUTH_TYPE, NL80211_AUTHTYPE_OPEN_SYSTEM);
     }
 
@@ -21040,16 +21204,22 @@ int wifi_supplicant_drv_authenticate(void *priv, struct wpa_driver_auth_params *
         (nla_put_u8(msg, NL80211_ATTR_MLO_LINK_ID, params->mld_link_id) ||
          nla_put(msg, NL80211_ATTR_MLD_ADDR, ETH_ALEN, params->ap_mld_addr))) {
         wifi_hal_error_print("%s:%d: Failed to set MLD parameters\n", __func__, __LINE__);
+        nlmsg_free(msg);
+        interface->u.sta.auth_req_status = -EINVAL;
         return -1;
     }
 #endif /* CONFIG_IEEE80211BE & CONFIG_GENERIC_MLO */
 
     ret = nl80211_send_and_recv(msg, NULL, &g_wifi_hal, NULL, NULL);
+    interface->u.sta.auth_req_status = ret;
     if (ret == 0) {
+        wifi_hal_info_print("%s:%d: NL80211_CMD_AUTHENTICATE accepted by driver for bssid:%s "
+            "auth_type:%s\n", __func__, __LINE__, auth_bssid_str, use_sae ? "SAE" : "OPEN_SYSTEM");
         return 0;
     }
-    wifi_hal_error_print("%s:%d: autheticate command failed: ret=%d (%s)\n", __func__, __LINE__,
-            ret, strerror(-ret));
+    wifi_hal_error_print("%s:%d: autheticate command failed for bssid:%s auth_type:%s: ret=%d (%s)\n",
+            __func__, __LINE__, auth_bssid_str, use_sae ? "SAE" : "OPEN_SYSTEM", ret,
+            strerror(-ret));
     return -1;
 }
 

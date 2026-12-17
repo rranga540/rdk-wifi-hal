@@ -1179,6 +1179,14 @@ INT wifi_hal_connect(INT ap_index, wifi_bss_info_t *bss)
 
     backhaul = &interface->u.sta.backhaul;
 
+    {
+        mac_addr_str_t req_bssid_str;
+        wifi_hal_info_print("%s:%d: vap_index:%d interface:%s requested bssid:%s ssid:%s "
+            "freq:%d band:0x%x ie_len:%zu security_mode:%d\n", __func__, __LINE__, ap_index,
+            interface->name, to_mac_str(bss->bssid, req_bssid_str), bss->ssid, bss->freq,
+            bss->oper_freq_band, (size_t)bss->ie_len, vap->u.sta_info.security.mode);
+    }
+
     if ((bss != NULL) && (memcmp(null_mac, bss->bssid, sizeof(bssid_t)) != 0)) {
         memcpy(backhaul, bss, sizeof(wifi_bss_info_t));
     } else {
@@ -1202,12 +1210,22 @@ INT wifi_hal_connect(INT ap_index, wifi_bss_info_t *bss)
 
         *backhaul = *best;
         pthread_mutex_unlock(&interface->scan_info_mutex);
+        {
+            mac_addr_str_t best_bssid_str;
+            wifi_hal_info_print("%s:%d: selected bssid:%s from scan list (rssi:%d freq:%d "
+                "ie_len:%zu)\n", __func__, __LINE__, to_mac_str(backhaul->bssid, best_bssid_str),
+                backhaul->rssi, backhaul->freq, (size_t)backhaul->ie_len);
+        }
     }
 
     if (nl80211_connect_sta(interface) != 0) {
+        wifi_hal_error_print("%s:%d: nl80211_connect_sta failed for vap_index:%d\n", __func__,
+            __LINE__, ap_index);
         return RETURN_ERR;
     }
 
+    wifi_hal_info_print("%s:%d: connect request started for vap_index:%d\n", __func__, __LINE__,
+        ap_index);
     return RETURN_OK;
 }
 
